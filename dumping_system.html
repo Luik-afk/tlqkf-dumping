@@ -105,6 +105,7 @@
     .pill { display:inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 800; margin-left: 6px; }
     .pill-fallback { background: #fff3cd; color:#856404; }
     .pill-uncov { background: #d1ecf1; color:#0c5460; }
+    .pill-over { background: #f8d7da; color:#721c24; }
   </style>
 </head>
 
@@ -166,7 +167,7 @@
           <label>대체 추천 상위 밀도 비율(%) (fallback): <span id="topPctVal">30</span></label>
           <input type="range" id="topPct" min="10" max="60" value="30" step="5"
                  oninput="document.getElementById('topPctVal').textContent=this.value">
-          <div class="small-note">미커버 포인트가 0개일 때, 상위 밀도 구간을 후보로 사용합니다.</div>
+          <div class="small-note">미커버·과부하 기반 후보가 모두 빈 경우, 상위 밀도로 후보를 생성합니다.</div>
         </div>
 
         <div class="input-group">
@@ -176,15 +177,14 @@
 
         <div class="input-group">
           <label>쓰레기통 후보(추천) 개수</label>
-          <input type="number" id="binN" value="5" min="1" max="20">
-          <div class="small-note">후보를 많이 뽑아두고, 아래에서 선택/해제로 “추가 설치 시나리오”를 비교합니다.</div>
+          <input type="number" id="binN" value="6" min="1" max="20">
+          <div class="small-note">후보를 많이 뽑아두고 아래에서 선택/해제로 시나리오를 비교합니다.</div>
         </div>
 
         <button class="btn btn-primary" onclick="analyze()">🔍 1) 기본 분석 + 후보 생성</button>
 
         <div class="small-note">
-          “기본 분석”은 현재(기존 시설) 기준 지표를 계산합니다.<br>
-          “시나리오 분석”은 선택한 후보 쓰레기통을 실제로 설치했다고 가정하여 지표를 재계산합니다.
+          후보 생성 기준이 “미커버”에만 고정되지 않고, <b>과부하(혼잡)</b> 구간도 함께 반영됩니다.
         </div>
       </div>
 
@@ -192,8 +192,8 @@
         <h3>🧩 쓰레기통 후보 선택 (시나리오)</h3>
         <div class="cand-wrap">
           <div class="small-note">
-            후보는 “미커버 구간(우선)” 또는 “상위 밀도 구간(fallback)”을 기반으로 생성됩니다.
             체크한 후보만 “추가 설치”로 반영됩니다.
+            후보는 (1) 미커버 기반, (2) 과부하 기반, (3) fallback(상위 밀도) 중 하나로 생성됩니다.
           </div>
 
           <div class="cand-actions">
@@ -291,22 +291,20 @@
 
     let data = { heatmap: [], bin: [], cctv: [], user: [] };
 
-    // 기본 분석 결과
     let results = {
       clusters: [],
-      cctvRecs: [],
       binEval: [],
       coverageCCTV: 0,
       uncovBinCount: 0,
+      overloadPointCount: 0,
       fallbackUsed: false,
-      candidateForBinsCount: 0,
+      candidatePointsUsed: { uncov: 0, overload: 0, fallback: 0 },
       binCandidates: [] // {id, lat, lon, reasonTag}
     };
 
-    // 시나리오(선택 후보 설치) 결과
     let scenario = {
       selectedCandidateIds: new Set(),
-      activeBins: [], // 기존 + 선택 후보(가상)
+      activeBins: [],
       metrics: {
         coverageCCTV: 0,
         uncoveredBinPoints: 0,
@@ -317,13 +315,8 @@
 
     const DEFAULT_CCTV_RADIUS = 40;
 
-    // (시나리오 모델) “히트맵 포인트가 만들어내는 추가 적재량” 스케일
-    // - density가 0.3~0.9 정도인 경우, 포인트당 약 6~18 수준의 수요가 생성된다고 가정
+    // (시나리오) 수요 분산 스케일
     const DEMAND_SCALE = 20;
-
-    // (시나리오 모델) 해당 반경 내 “가장 가까운 쓰레기통”으로 수요가 분산된다고 가정
-    // - 쓰레기통 반경 밖이면 분산 불가(해당 포인트는 미커버로 남음)
-    // =========================
 
     window.onload = () => {
       map = L.map('map').setView([36.3645, 127.354], 16);
@@ -365,9 +358,6 @@
       renderScenarioMetrics(null);
     };
 
-    // =========================
-    // UI helpers
-    // =========================
     function switchTab(name, el) {
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
@@ -405,9 +395,6 @@
       setTimeout(() => t.remove(), 2500);
     }
 
-    // =========================
-    // Parameters
-    // =========================
     function getBinRadiusDefault() {
       const v = +document.getElementById('binRadiusDefault').value;
       return Number.isFinite(v) ? v : 70;
@@ -418,15 +405,14 @@
     }
 
     // =========================
-    // CSV load / dummy
+    // Dummy / CSV
     // =========================
     function generateDummy() {
       const base = [36.3645, 127.354];
       data = { heatmap: [], bin: [], cctv: [], user: [] };
 
-      for (let i = 0; i < 40; i++) {
-        // 일부는 고밀도(핫스팟) 쪽으로 치우치게
-        const bias = (i % 8 === 0) ? 0.9 : 0.5;
+      for (let i = 0; i < 45; i++) {
+        const bias = (i % 9 === 0) ? 0.95 : 0.55;
         data.heatmap.push({
           id: 'H' + (i + 1),
           lat: base[0] + (Math.random() - 0.5) * 0.004,
@@ -439,12 +425,13 @@
       const types = ['일반,플라스틱,캔,유리', '일반,유리', '플라스틱,캔'];
       for (let i = 0; i < 10; i++) {
         const cap = 80 + Math.floor(Math.random() * 70);
+        const nearFull = (i % 4 === 0) ? Math.floor(cap * (0.85 + Math.random() * 0.12)) : Math.floor(Math.random() * cap);
         data.bin.push({
           id: 'B' + (i + 1),
           lat: base[0] + (Math.random() - 0.5) * 0.003,
           lon: base[1] + (Math.random() - 0.5) * 0.003,
           capacity: cap,
-          current_load: Math.floor(Math.random() * cap),
+          current_load: Math.min(cap, nearFull),
           trash_types: types[Math.floor(Math.random() * types.length)],
           coverage_radius_m: getBinRadiusDefault()
         });
@@ -464,7 +451,6 @@
       analyze();
     }
 
-    // 따옴표 포함 쉼표 안전 파싱
     function parseCSVLine(line) {
       const out = [];
       let cur = '';
@@ -571,7 +557,6 @@
     function analyze() {
       if (data.heatmap.length === 0) { toast('데이터를 먼저 로드하세요'); return; }
 
-      // 기본 반경 보정
       const BIN_RADIUS_DEFAULT = getBinRadiusDefault();
       data.bin = data.bin.map(b => ({
         ...b,
@@ -606,7 +591,7 @@
       // 2) CCTV 커버율(기본)
       results.coverageCCTV = computeCCTVCoverageRate(data.heatmap, data.cctv);
 
-      // 3) 쓰레기통 상태(기본) - 기존 로직 유지
+      // 3) 쓰레기통 상태(기본)
       results.binEval = data.bin.map(b => {
         const ratio = b.capacity > 0 ? (b.current_load / b.capacity) : 1.0;
         let local = 0;
@@ -616,40 +601,121 @@
         return { ...b, ratio, pred, status };
       });
 
-      // 4) 쓰레기통 미커버 포인트(기본)
-      const uncovB = data.heatmap.filter(h =>
-        !data.bin.some(b => dist(h.lat, h.lon, b.lat, b.lon) <= (b.coverage_radius_m || BIN_RADIUS_DEFAULT))
-      );
-      results.uncovBinCount = uncovB.length;
+      // 4) 미커버 + 과부하 포인트 분리 (핵심 개선)
+      const assign = assignHeatPointsToBins(data.heatmap, data.bin, BIN_RADIUS_DEFAULT);
+      const uncovPts = assign.uncovered;
 
-      // 5) 쓰레기통 후보 생성
-      // - 원칙: 미커버 포인트 기반
-      // - 미커버가 0이면: 상위 밀도 구간 기반(fallback)
-      let candidateForBins = uncovB;
+      // 과부하(또는 임박) 쓰레기통 집합
+      const overloadBins = new Set(
+        results.binEval
+          .filter(b => b.status === '과부하' || b.pred >= 0.85)
+          .map(b => b.id)
+      );
+
+      const overloadPts = assign.assigned
+        .filter(x => x.binId && overloadBins.has(x.binId))
+        .map(x => x.point);
+
+      results.uncovBinCount = uncovPts.length;
+      results.overloadPointCount = overloadPts.length;
+
+      // 5) 후보 생성: 미커버 + 과부하 혼합
+      const totalK = Math.max(1, +document.getElementById('binN').value || 1);
+
+      // 둘 다 없으면 fallback(상위 밀도)
       let fallbackUsed = false;
 
-      if (candidateForBins.length === 0) {
+      let kUncov = 0, kOver = 0, kFallback = 0;
+      if (uncovPts.length === 0 && overloadPts.length === 0) {
         fallbackUsed = true;
+        kFallback = totalK;
+      } else {
+        // 둘 다 있으면 최소 1개씩 보장(단, totalK가 1이면 큰 쪽으로 1)
+        if (uncovPts.length > 0 && overloadPts.length > 0) {
+          if (totalK === 1) {
+            kUncov = (uncovPts.length >= overloadPts.length) ? 1 : 0;
+            kOver = (kUncov === 1) ? 0 : 1;
+          } else {
+            kUncov = 1;
+            kOver = 1;
+            const remain = totalK - 2;
+
+            // 남는 개수는 포인트 비율로 분배
+            const sum = uncovPts.length + overloadPts.length;
+            const addUncov = Math.round(remain * (uncovPts.length / sum));
+            kUncov += addUncov;
+            kOver += (remain - addUncov);
+
+            // 혹시 한쪽이 포인트 수보다 크게 잡히면 보정
+            kUncov = Math.min(kUncov, uncovPts.length);
+            kOver = Math.min(kOver, overloadPts.length);
+
+            // 보정 후 총합이 부족하면 남는 쪽에 채움
+            while (kUncov + kOver < totalK) {
+              if (kUncov < uncovPts.length) kUncov++;
+              else if (kOver < overloadPts.length) kOver++;
+              else break;
+            }
+          }
+        } else if (uncovPts.length > 0) {
+          kUncov = Math.min(totalK, uncovPts.length);
+        } else {
+          kOver = Math.min(totalK, overloadPts.length);
+        }
+      }
+
+      // fallback pool 구성
+      let fallbackPool = [];
+      if (kFallback > 0) {
         const topPct = getTopPct() / 100;
         const sorted = [...data.heatmap].sort((a, b) => b.density - a.density);
         const topCount = Math.max(5, Math.floor(sorted.length * topPct));
-        candidateForBins = sorted.slice(0, topCount);
+        fallbackPool = sorted.slice(0, topCount);
+      }
+
+      // kmeans 분리 수행
+      const uncovCents = (kUncov > 0) ? kmeans(uncovPts, kUncov).map((c, idx) => ({
+        id: 'RB_U' + (idx + 1),
+        lat: c.lat, lon: c.lon,
+        reasonTag: 'uncov'
+      })) : [];
+
+      const overCents = (kOver > 0) ? kmeans(overloadPts, kOver).map((c, idx) => ({
+        id: 'RB_O' + (idx + 1),
+        lat: c.lat, lon: c.lon,
+        reasonTag: 'overload'
+      })) : [];
+
+      const fbCents = (kFallback > 0) ? kmeans(fallbackPool, Math.min(kFallback, fallbackPool.length)).map((c, idx) => ({
+        id: 'RB_F' + (idx + 1),
+        lat: c.lat, lon: c.lon,
+        reasonTag: 'fallback'
+      })) : [];
+
+      // 합치고 중복(가까운 후보) 제거
+      let merged = [...uncovCents, ...overCents, ...fbCents];
+      merged = dedupeCandidatesByDistance(merged, 25);
+
+      // 혹시 dedupe로 개수가 줄면, fallback에서 채우기
+      if (merged.length < totalK) {
+        const need = totalK - merged.length;
+        if (fallbackPool.length > 0) {
+          const add = kmeans(fallbackPool, Math.min(need, fallbackPool.length)).map((c, idx) => ({
+            id: 'RB_A' + (idx + 1),
+            lat: c.lat, lon: c.lon,
+            reasonTag: 'fallback'
+          }));
+          merged = dedupeCandidatesByDistance([...merged, ...add], 25).slice(0, totalK);
+        }
+      } else {
+        merged = merged.slice(0, totalK);
       }
 
       results.fallbackUsed = fallbackUsed;
-      results.candidateForBinsCount = candidateForBins.length;
+      results.candidatePointsUsed = { uncov: uncovPts.length, overload: overloadPts.length, fallback: fallbackPool.length };
+      results.binCandidates = merged;
 
-      const k = Math.max(1, Math.min(+document.getElementById('binN').value, candidateForBins.length || 1));
-      const cents = kmeans(candidateForBins, k);
-
-      results.binCandidates = cents.map((c, idx) => ({
-        id: 'RB' + (idx + 1),
-        lat: c.lat,
-        lon: c.lon,
-        reasonTag: fallbackUsed ? 'fallback' : 'uncov'
-      }));
-
-      // 후보 선택 상태 초기화(기본은 전부 해제)
+      // 후보 선택 상태 초기화(기본 전부 해제)
       scenario.selectedCandidateIds = new Set();
       renderCandidateList();
 
@@ -661,19 +727,16 @@
         uncovBinPoints: results.uncovBinCount
       });
 
-      // 시나리오 지표는 아직 없음(초기화)
       renderScenarioMetrics(null);
       document.getElementById('scenarioNote').textContent = '후보 선택 후 “시나리오 분석”을 실행하세요.';
 
-      // 표 출력
       renderBinTable(results.binEval);
-
-      // 지도 갱신(기본 + 후보 표시)
       updateMap();
 
-      // 디버그
       document.getElementById('debugLine').textContent =
-        `후보 생성 기준: ${results.fallbackUsed ? '상위 밀도(fallback)' : '미커버(우선)'} / 후보용 포인트: ${results.candidateForBinsCount}개 / 미커버 포인트(기본): ${results.uncovBinCount}개`;
+        `후보 생성 기준: 미커버(${uncovPts.length}) + 과부하(${overloadPts.length})` +
+        (fallbackUsed ? ` + fallback(${fallbackPool.length})` : '') +
+        ` / 후보 개수: ${results.binCandidates.length} (요청 ${totalK})`;
 
       toast('기본 분석 및 후보 생성 완료');
     }
@@ -685,6 +748,31 @@
         if (cctvs.some(c => dist(h.lat, h.lon, c.lat, c.lon) <= (c.coverage_radius_m || DEFAULT_CCTV_RADIUS))) covered++;
       });
       return covered / heatPoints.length;
+    }
+
+    // heatmap 포인트를 "반경 내 가장 가까운 쓰레기통"에 배정(없으면 미커버)
+    function assignHeatPointsToBins(heatPts, bins, defaultRadius) {
+      const assigned = [];
+      const uncovered = [];
+
+      heatPts.forEach(p => {
+        let best = null;
+        let bestD = Infinity;
+
+        bins.forEach(b => {
+          const R = b.coverage_radius_m || defaultRadius;
+          const d = dist(p.lat, p.lon, b.lat, b.lon);
+          if (d <= R && d < bestD) {
+            bestD = d;
+            best = b;
+          }
+        });
+
+        if (!best) uncovered.push(p);
+        else assigned.push({ point: p, binId: best.id, distance: bestD });
+      });
+
+      return { assigned, uncovered };
     }
 
     function kmeans(pts, k) {
@@ -714,6 +802,15 @@
       return cents.map(c => ({ lat: c.lat, lon: c.lon }));
     }
 
+    function dedupeCandidatesByDistance(cands, minDistMeters) {
+      const kept = [];
+      cands.forEach(c => {
+        const ok = kept.every(k => dist(c.lat, c.lon, k.lat, k.lon) >= minDistMeters);
+        if (ok) kept.push(c);
+      });
+      return kept;
+    }
+
     // =========================
     // Candidate selection UI
     // =========================
@@ -728,9 +825,10 @@
       list.innerHTML = '';
       results.binCandidates.forEach(c => {
         const checked = scenario.selectedCandidateIds.has(c.id) ? 'checked' : '';
-        const pill = c.reasonTag === 'fallback'
-          ? `<span class="pill pill-fallback">fallback</span>`
-          : `<span class="pill pill-uncov">미커버</span>`;
+        const pill =
+          (c.reasonTag === 'fallback') ? `<span class="pill pill-fallback">fallback</span>` :
+          (c.reasonTag === 'overload') ? `<span class="pill pill-over">과부하</span>` :
+          `<span class="pill pill-uncov">미커버</span>`;
 
         const item = document.createElement('div');
         item.className = 'cand-item';
@@ -753,17 +851,14 @@
       if (isOn) scenario.selectedCandidateIds.add(id);
       else scenario.selectedCandidateIds.delete(id);
       updateCandidateSummary();
-      updateMap(); // 선택 상태를 지도에 즉시 반영
+      updateMap();
     }
 
     function selectAllCandidates(on) {
       if (!results.binCandidates || results.binCandidates.length === 0) return;
-      if (on) {
-        results.binCandidates.forEach(c => scenario.selectedCandidateIds.add(c.id));
-      } else {
-        scenario.selectedCandidateIds.clear();
-      }
-      // 체크박스 동기화
+      if (on) results.binCandidates.forEach(c => scenario.selectedCandidateIds.add(c.id));
+      else scenario.selectedCandidateIds.clear();
+
       results.binCandidates.forEach(c => {
         const el = document.getElementById('chk_' + c.id);
         if (el) el.checked = on;
@@ -779,29 +874,19 @@
     }
 
     // =========================
-    // Scenario analysis (selected candidates installed)
+    // Scenario analysis
     // =========================
     function runScenarioAnalysis() {
       if (!results.binCandidates || results.binCandidates.length === 0) {
         toast('먼저 “기본 분석 + 후보 생성”을 실행하세요.');
         return;
       }
-      if (data.heatmap.length === 0) {
-        toast('데이터가 없습니다.');
-        return;
-      }
+      if (data.heatmap.length === 0) { toast('데이터가 없습니다.'); return; }
 
       const BIN_RADIUS_DEFAULT = getBinRadiusDefault();
+      const selected = results.binCandidates.filter(c => scenario.selectedCandidateIds.has(c.id));
 
-      // 1) 시나리오 쓰레기통 구성: 기존 + 선택 후보(가상 쓰레기통)
-      const selectedCandidates = results.binCandidates.filter(c => scenario.selectedCandidateIds.has(c.id));
-
-      // 가상 쓰레기통 스펙(정책 시뮬레이션 가정값)
-      // - 초기 적재량: 0
-      // - 용량: 120
-      // - 수용: 전 품목
-      // - 반경: 기본 반경
-      const virtualBins = selectedCandidates.map(c => ({
+      const virtualBins = selected.map(c => ({
         id: c.id,
         lat: c.lat,
         lon: c.lon,
@@ -813,50 +898,34 @@
       }));
 
       scenario.activeBins = [
-        ...data.bin.map(b => ({...b, __virtual: false})),
+        ...data.bin.map(b => ({...b, __virtual: false, coverage_radius_m: b.coverage_radius_m || BIN_RADIUS_DEFAULT })),
         ...virtualBins
       ];
 
-      // 2) 지표 계산(요청 항목)
-      // - CCTV 커버율: 시설 추가가 CCTV가 아니므로 값 자체는 변하지 않지만 “시나리오에서도 동일 지표로 제시”
       const cctvCov = computeCCTVCoverageRate(data.heatmap, data.cctv);
-
-      // - 핫스팟: 히트맵 기반(시설 설치로 히트맵 자체가 바뀌지는 않는다고 가정) → 기본과 동일
       const hotspots = results.clusters.length;
 
-      // - 쓰레기통 미커버 포인트: (기존 + 가상) 쓰레기통 반경으로 재계산
-      let uncovered = 0;
-
-      // - 과부하 쓰레기통 개수: “수요 분산 모델”로 재계산
-      //   각 히트맵 포인트의 수요(density*DEMAND_SCALE)를 반경 내 ‘가장 가까운’ 쓰레기통에 배정
-      const demandAssigned = new Map(); // binId -> demand
+      // 수요 분산 + 미커버 계산
+      const demandAssigned = new Map();
       scenario.activeBins.forEach(b => demandAssigned.set(b.id, 0));
 
+      let uncovered = 0;
       data.heatmap.forEach(h => {
         const demand = Math.max(0, h.density) * DEMAND_SCALE;
 
-        // 반경 내 가장 가까운 쓰레기통 찾기
         let best = null;
         let bestD = Infinity;
 
         scenario.activeBins.forEach(b => {
           const R = b.coverage_radius_m || BIN_RADIUS_DEFAULT;
           const d = dist(h.lat, h.lon, b.lat, b.lon);
-          if (d <= R && d < bestD) {
-            bestD = d;
-            best = b;
-          }
+          if (d <= R && d < bestD) { bestD = d; best = b; }
         });
 
-        if (!best) {
-          uncovered++;
-          return;
-        }
-
+        if (!best) { uncovered++; return; }
         demandAssigned.set(best.id, demandAssigned.get(best.id) + demand);
       });
 
-      // 과부하 판단: (현재 적재 + 할당 수요) / 용량 >= 0.85
       let overload = 0;
       scenario.activeBins.forEach(b => {
         const cap = b.capacity > 0 ? b.capacity : 1;
@@ -872,18 +941,13 @@
         hotspots: hotspots
       };
 
-      // 3) 렌더링
       renderScenarioMetrics(scenario.metrics);
-
-      // 부가 안내(선택 수/가상 쓰레기통 수)
       document.getElementById('scenarioNote').textContent =
-        `선택 후보 ${selectedCandidates.length}개를 “추가 설치”로 반영했습니다. (가상 쓰레기통 ${virtualBins.length}개)`;
+        `선택 후보 ${selected.length}개를 “추가 설치”로 반영했습니다. (가상 쓰레기통 ${virtualBins.length}개)`;
 
-      // 지도 갱신(선택된 후보를 “설치됨”으로 표시)
       updateMap();
-
       toast('시나리오 분석 완료');
-      // 분석 탭으로 이동
+
       const analysisTabEl = [...document.querySelectorAll('.tab')].find(t => t.textContent.includes('분석'));
       if (analysisTabEl) switchTab('analysis', analysisTabEl);
     }
@@ -900,20 +964,17 @@
     function updateMap() {
       clearOverlays();
 
-      // heat
       if (data.heatmap.length > 0) {
         const heat = L.heatLayer(data.heatmap.map(h => [h.lat, h.lon, h.density]), { radius: 25, blur: 35 });
         heat.addTo(map); overlays.push(heat);
       }
 
-      // hotspots
       results.clusters.forEach(c => {
         const m = L.circleMarker([c.lat, c.lon], { radius: 10, fillColor: 'red', color: 'red', fillOpacity: 0.6 })
           .bindPopup(`핫스팟 ${c.id}<br>포인트 수: ${c.size}<br>밀도 합: ${c.density.toFixed(2)}`);
         m.addTo(map); overlays.push(m);
       });
 
-      // CCTV (existing)
       data.cctv.forEach(c => {
         const m = L.circleMarker([c.lat, c.lon], { radius: 5, fillColor: 'blue', color: 'blue', fillOpacity: 0.85 })
           .bindPopup(`CCTV ${c.id}<br>반경: ${(c.coverage_radius_m || DEFAULT_CCTV_RADIUS)}m`);
@@ -923,7 +984,6 @@
         r.addTo(map); overlays.push(r);
       });
 
-      // bins (existing)
       if (results.binEval && results.binEval.length > 0) {
         results.binEval.forEach(b => {
           const color = b.status === '여유' ? 'green' : b.status === '보통' ? 'orange' : 'red';
@@ -932,7 +992,6 @@
           m.addTo(map); overlays.push(m);
         });
       } else {
-        // 최소 표시(데이터만 있을 때)
         data.bin.forEach(b => {
           const m = L.circleMarker([b.lat, b.lon], { radius: 6, fillColor: 'green', color: 'green', fillOpacity: 0.75 })
             .bindPopup(`${b.id}<br>수용: ${b.trash_types}`);
@@ -940,22 +999,26 @@
         });
       }
 
-      // bin candidates:
-      // - 선택 안됨: 🗑️ (후보)
-      // - 선택됨: ✅🗑️ (설치 가정)
+      // 후보 아이콘: 미커버=🗑️, 과부하=⚠️🗑️, fallback=🗑️⭐
       if (results.binCandidates && results.binCandidates.length > 0) {
         results.binCandidates.forEach(c => {
           const selected = scenario.selectedCandidateIds.has(c.id);
-          const iconHtml = selected ? '✅🗑️' : '🗑️';
-          const tag = c.reasonTag === 'fallback' ? 'fallback(상위 밀도)' : '미커버 기반';
+          const baseIcon =
+            (c.reasonTag === 'overload') ? '⚠️🗑️' :
+            (c.reasonTag === 'fallback') ? '🗑️⭐' : '🗑️';
+          const iconHtml = selected ? ('✅' + baseIcon) : baseIcon;
+
+          const tagLabel =
+            (c.reasonTag === 'overload') ? '과부하 기반' :
+            (c.reasonTag === 'fallback') ? 'fallback(상위 밀도)' : '미커버 기반';
+
           const m = L.marker([c.lat, c.lon], {
-            icon: L.divIcon({ html: iconHtml, className: '', iconSize: [34, 34] })
-          }).bindPopup(`후보 쓰레기통 ${c.id}<br>기준: ${tag}<br>상태: ${selected ? '선택됨(설치 가정)' : '미선택'}<br>좌표: ${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}`);
+            icon: L.divIcon({ html: iconHtml, className: '', iconSize: [36, 36] })
+          }).bindPopup(`후보 쓰레기통 ${c.id}<br>기준: ${tagLabel}<br>상태: ${selected ? '선택됨(설치 가정)' : '미선택'}<br>좌표: ${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}`);
           m.addTo(map); overlays.push(m);
         });
       }
 
-      // user marker (if filled)
       const uLat = +document.getElementById('userLat').value;
       const uLon = +document.getElementById('userLon').value;
       if (!Number.isNaN(uLat) && !Number.isNaN(uLon)) {
